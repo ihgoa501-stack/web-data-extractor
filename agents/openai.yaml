@@ -1,0 +1,3 @@
+interface:
+  display_name: "网页数据提取,short_description=构建 Tampermonkey 用户脚本来从网页中抓取结构化数据。先侦察数据来源再选择截获策略，处理分页/认证/限流，导出 CSV/Excel/JSON。,default_prompt=用户需要从网页提取数据。引导用户先打开 DevTools Network 面板确定数据来源（API 还是 DOM），再选择合适的截获层级（L1 劫持 fetch/XHR、L2 GM_xmlhttpRequest、L3 Hook 应用状态、L4 DOM 解析），然后分步实现脚本。"
+  short_description: "网页数据提取,short_description=构建 Tampermonkey 用户脚本来从网页中抓取结构化数据 helper"
