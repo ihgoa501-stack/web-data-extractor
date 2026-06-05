@@ -4,87 +4,198 @@ description: >
   Build Tampermonkey userscripts to scrape/extract data from web pages.
   Use when the user wants to extract structured data from a website (tables, lists, search results, analytics dashboards),
   export data that a website only shows in paginated tables,
-  or "grab all data from this page". Covers four extraction approaches:
-  L1 fetch/XHR interception, L2 GM_xmlhttpRequest, L3 app state hooks, L4 DOM parsing.
-  Guides through reconnaissance first (identify data source), then implementation.
+  or "grab all data from this page". The script auto-discovers the data source — the user does NOT need to use DevTools.
+  Covers L1 fetch/XHR interception and L4 DOM parsing approaches with auto-pagination and CSV/Excel export.
 ---
 
 # Web Data Extractor
 
-Build userscripts that extract structured data from web pages. The core idea: **find where data travels between server and browser, and intercept it there.**
+Build userscripts that extract structured data from web pages. **The script discovers the data — the user just browses and clicks buttons.**
 
-## Workflow
+## Core principle
 
-Follow these steps in order. Do NOT skip reconnaissance.
+Don't ask the user to open DevTools or analyze Network requests. The script should:
 
-### 1. Reconnaissance (don't write code yet)
+1. Monitor all XHR/fetch responses automatically
+2. Auto-detect which response contains the target data (tabular records with identifiable fields)
+3. Auto-learn the API endpoint, request format, and pagination mechanism
+4. Let the user click one button to fetch and one button to export
 
-Ask the user: "Open DevTools Network panel, refresh the page, and tell me what XHR/Fetch requests you see that return data."
+> Reference: [references/methodology.md](references/methodology.md) for code templates and the full checklist.
 
-If they can't access the page (auth wall), ask them to describe:
-- What kind of page (SPA? SSR? Dashboard with tables?)
-- How data appears (table? cards? infinite scroll?)
-- Is there pagination? Search/filter?
+## Script architecture
 
-Based on their answer, identify the data source:
+Every data extraction script has these six parts:
 
-| They see | Data path | Strategy |
-|----------|-----------|----------|
-| XHR/Fetch returning JSON | **API** | L1 or L2 |
-| HTML contains data (View Source) | **SSR** | L4 (DOM) |
-| Dynamic render, no clear data request | **WS/SSE/inline JS** | L3 or search `window` |
-| Data in canvas/images only | **Visual** | OCR (suggest giving up) |
+```
+1. Auto-detection   →  Recognize data records in any JSON response
+2. API learning      →  Save URL + headers + body from the real page request
+3. Pagination        →  Auto-detect offset/page key, handle string→number
+4. Data accumulation →  Dedup, count, show in UI
+5. UI panel          →  Big counter + page input + fetch button + export buttons
+6. Export            →  CSV (BOM) + JSON, with Chinese/readable headers
+```
 
-### 2. Choose interception level
+## Implementation guide
 
-**Always prefer L2 over L1.** Pick the first feasible option:
+### 1. Auto-detection: recognize "a record" in any JSON
 
-- **L2 (GM_xmlhttpRequest)**: If the user can copy the API URL + headers. Cleanest, zero page interference. Requires `@grant GM_xmlhttpRequest`.
-- **L1 (fetch/XHR interception)**: If L2 isn't feasible (complex CSRF, dynamic tokens). Must use `@run-at document-start`. Only intercept URLs matching the target API pattern — never intercept all requests.
-- **L4 (DOM parsing)**: If data is SSR or already in the DOM. Fallback for everything.
-- **L3 (app state hooks)**: React/Vue state trees. Last resort, fragile.
+Don't hardcode field names. The detector checks if an object has BOTH a text-like field AND a numeric/metric field:
 
-### 3. Handle pagination
+```javascript
+const TEXT_FIELDS = new Set(['query','text','keyword','name','title',...]);
+const METRIC_FIELDS = new Set(['count','ca','price','views','orders',...]);
 
-Ask the user to navigate to page 2 and compare the request bodies. Identify:
-- The pagination key name (`offset`, `page`, `cursor`, etc.)
-- The value type (**check if it's string or number**)
-- The pattern: offset-based (`0→50→100`), page-based (`1→2→3`), or cursor-based
+function looksLikeRecord(obj) {
+    const keys = Object.keys(obj);
+    return keys.some(k => TEXT_FIELDS.has(k))
+        && keys.some(k => METRIC_FIELDS.has(k));
+}
+```
 
-**Always use `Number()` on pagination values before arithmetic.** String concatenation (`"0" + 50 = "050"`) is the #1 bug.
+Then recursively search any JSON response for arrays of records:
 
-### 4. Build the script
+```javascript
+function deepSearch(data, depth) {
+    if (Array.isArray(data)) {
+        if (data.filter(looksLikeRecord).length > 50%) ingest(data);
+        else data.forEach(item => deepSearch(item));
+    } else if (typeof data === 'object') {
+        Object.values(data).forEach(v => { if (Array.isArray(v)) deepSearch(v); });
+        if (looksLikeRecord(data)) ingest([data]);
+    }
+}
+```
 
-Provide a complete Tampermonkey userscript with:
+### 2. API learning: save the real request
 
-- `@run-at document-start` (essential for L1)
-- Network interceptor that only matches target API URLs
-- `response.clone()` before reading body
-- Pagination loop with incremental offset/page
-- 200-300ms delay between pages
-- In-memory dedup (Set of record keys)
-- Floating panel with: record counter, page input, fetch button, export buttons (CSV + JSON)
-- Console.log on every operation with a consistent `[Scraper]` prefix
-- CSV export with BOM (`﻿`) for Excel compatibility
+When the interceptor sees a response that contains records, save the request that triggered it:
 
-### 5. Debug and verify
+```javascript
+let apiConfig = null;  // {url, method, headers, body}
+let lastReqBody = null;
 
-After the user installs the script, tell them to:
+// In fetch interceptor:
+if (deepSearch(json) > 0 && !lastReqBody) {
+    lastReqBody = JSON.parse(originalRequestBody);
+    apiConfig = { url, method, headers, body: lastReqBody };
+}
+```
 
-1. Open Console (F12)
-2. Refresh page — verify `[Scraper] API配置已捕获` appears
-3. Click fetch — verify each request body and response in logs
-4. Check exported file has correct record count and no duplicates
+This gives you the exact URL, headers, and body template — no manual copy-paste needed.
+
+### 3. Pagination: auto-detect and replay
+
+Detect the pagination key by scanning the request body for known patterns:
+
+```javascript
+function detectPaginationKeys(body) {
+    const keys = Object.keys(body);
+    return {
+        offsetKey: keys.find(k => /^(offset|page|from|skip|cursor|start)$/i.test(k)) || 'offset',
+        limitKey:  keys.find(k => /^(limit|size|perPage|pageSize|count)$/i.test(k))  || 'limit',
+    };
+}
+```
+
+**Critical: always `Number()` the values.** API bodies often have strings (`"50"`). String `+=` does concatenation, not addition.
+
+When replaying, use `_deepSet` to find and update pagination keys at any nesting level:
+
+```javascript
+function _deepSet(obj, key, val, depth) {
+    if (!depth) depth = 0; if (depth > 6 || !obj) return false;
+    let found = false;
+    if (key in obj) { obj[key] = val; found = true; }
+    Object.values(obj).forEach(v => {
+        if (v && typeof v === 'object' && !Array.isArray(v))
+            if (_deepSet(v, key, val, depth+1)) found = true;
+    });
+    return found;
+}
+```
+
+Calculate starting offset from already-captured records:
+
+```javascript
+const lim = Number(apiConfig.body[limitKey] || 50);
+let offset = Math.ceil(capturedData.length / lim) * lim;  // Skip already-loaded pages
+```
+
+### 4. Interception: safe and scoped
+
+Patch at script top-level (before page scripts run). Only intercept target URLs:
+
+```javascript
+// @run-at document-start
+
+const origFetch = window.fetch;
+window.fetch = function(url, opts) {
+    const reqUrl = typeof url === 'string' ? url : url.url;
+
+    // Passthrough: don't touch requests that don't look like data APIs
+    if (!reqUrl.includes('api') && !reqUrl.includes('query') && !reqUrl.includes('search')) {
+        return origFetch.apply(this, arguments);
+    }
+
+    // Save request body for later replay
+    if (opts && opts.body) {
+        try { lastSeenBody = JSON.parse(opts.body); } catch(e) {}
+    }
+
+    return origFetch.apply(this, arguments).then(async resp => {
+        const clone = resp.clone();
+        try {
+            const text = await clone.text();
+            if (text.length < 10_000_000 && (text.startsWith('{') || text.startsWith('['))) {
+                const added = deepSearch(JSON.parse(text));
+                if (added > 0 && lastSeenBody) saveReqBody(lastSeenBody);
+            }
+        } catch(e) {}
+        return resp;
+    });
+};
+```
+
+Also patch `XMLHttpRequest` for pages that use XHR instead of fetch.
+
+### 5. UI: simple and labeled
+
+Every element needs a text label. The user should never guess:
+
+- **Big number**: records captured so far
+- **Input + button**: "抓取总共 [N] 页 [开始]"
+- **Backup button**: "抓取当前页" (DOM scrape fallback)
+- **Export row**: "导出: [CSV] [Excel] [JSON] [清空]"
+- **Status bar**: shows progress, errors, API readiness
+
+### 6. Logging: debug without DevTools (almost)
+
+Every action logs to console with a consistent prefix. When something goes wrong, tell the user "open Console (F12) and send me the [Scraper] lines":
+
+```javascript
+console.log('[Scraper] 配置:', {url, method, offsetKey, limitKey, bodySample});
+console.log('[Scraper] 请求 #1:', JSON.stringify(reqBody).slice(0, 300));
+console.log('[Scraper] 响应: HTTP', status, '新增:', added, '总数:', total);
+```
+
+## The user's experience
+
+```
+1. Install script in Tampermonkey
+2. Open the target page → script auto-detects the API (status shows "API已就绪")
+3. Enter page count → click "开始" → watch counter go up
+4. Click "导出 CSV" or "导出 Excel" → download file
+```
+
+The user never opens DevTools unless something goes wrong and you ask them to check logs.
 
 ## Common pitfalls
 
-- **String vs number**: API bodies often have `"50"` not `50`. Always `Number()` before math.
-- **Intercepting too broadly**: Don't intercept all fetch calls. Match specific URL patterns only.
-- **Nested pagination keys**: `{pagination: {offset: 0}}` vs `{offset: 0}`. Search recursively.
-- **Late interception**: Putting patch code in `DOMContentLoaded` misses initial requests. Patch at script top-level with `@run-at document-start`.
-- **Template body pollution**: Don't save the first matching API body as the template. Only save it when the response actually contains the target data.
-- **Forgetting `response.clone()`**: fetch body can only be read once.
-
-## Reference
-
-See [references/methodology.md](references/methodology.md) for detailed code templates, edge case handling, and the complete checklist.
+- **String concat**: API values are strings. `Number()` everything before math.
+- **Late patching**: Patch at script top-level, not in DOMContentLoaded. Use `@run-at document-start`.
+- **Over-intercepting**: Don't parse every fetch response. Only those that might contain data.
+- **Template pollution**: Only save the request body when the response actually contained records.
+- **Nested pagination**: Keys may be in `{pagination: {offset: 0}}`. Use recursive `_deepSet`.
+- **Forgetting clone()**: Fetch body is one-time-use. Clone before reading.
+- **No labels on UI**: Every input and button needs descriptive text next to it.
